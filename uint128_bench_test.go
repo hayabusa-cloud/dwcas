@@ -86,6 +86,27 @@ func BenchmarkPairAccess(b *testing.B) {
 	})
 }
 
+func BenchmarkPairStoreLoad(b *testing.B) {
+	p := dwcas.New(0, ^uint64(0))
+	v := p.LoadRelaxed()
+
+	// A counted loop lets the compiler carry both words in registers.
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		v.Lo++
+		v.Hi--
+		p.StoreRelease(v)
+		v = p.LoadAcquire()
+	}
+	b.StopTimer()
+
+	want := dwcas.Uint128{Lo: uint64(b.N), Hi: ^uint64(b.N)}
+	if v != want {
+		b.Fatalf("after %d updates got %v, want %v", b.N, v, want)
+	}
+}
+
 func BenchmarkPairLoadShared(b *testing.B) {
 	p := dwcas.New(1, 2)
 	b.ReportAllocs()
