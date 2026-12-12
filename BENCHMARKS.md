@@ -2,6 +2,16 @@
 
 Run `make bench` for the package suite. It includes single-worker loads and stores, shared reads, and matching and mismatching CAS with both result forms.
 
+## Dependent store and load
+
+One goroutine increments `Lo`, decrements `Hi`, stores the pair with `StoreRelease` and reads it back with `LoadAcquire`. Each iteration uses both words from the previous load. The benchmark checks the final pair after timing.
+
+```sh
+go test -run='^$' -bench='^BenchmarkPairStoreLoad$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s .
+```
+
+On [supported amd64 systems](README.md#supported-architectures-and-backends), repeat with `-tags=dwcas_avx`. Compare `ns/op` per complete update on the same CPU. Use the [handoff benchmark](#producer-and-consumer-handoff) to include communication between goroutines.
+
 ## Toggle a shared pair
 
 Workers use `Relaxed` to toggle one pair between two values. Each operation counts one successful swap. Set the worker counts with `-cpu`.
