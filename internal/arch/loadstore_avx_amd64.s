@@ -16,6 +16,8 @@ TEXT ·LoadAcquire(SB), NOSPLIT, $0-24
 
 TEXT ·StoreRelease(SB), NOSPLIT, $0-24
 	MOVQ	ptr+0(FP), DI
-	VMOVDQU	value_Lo+8(FP), X0
+	// Match the caller's two 8-byte stores to allow store forwarding.
+	VMOVQ	value_Lo+8(FP), X0
+	VMOVHPS	value_Hi+16(FP), X0, X0
 	VMOVDQA	X0, (DI)
 	RET
