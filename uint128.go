@@ -18,12 +18,12 @@ import "code.hybscloud.com/dwcas/internal/arch"
 // in Lo or Hi. A queue can keep pointers in a reachable slice and store a
 // slot index and generation in the pair.
 //
-// Method receivers must point to writable, 16-byte-aligned memory. On the
-// default arm64 backend, loads and stores require Normal memory with Inner
-// and Outer Write-Back cacheability, as in the Go heap. The amd64 dwcas_avx
-// backend also requires write-back memory. A load or failed
-// comparison may write back the value it observes. Use the methods for
-// concurrent access to the pair.
+// Receivers must be non-nil and point to writable, 16-byte-aligned memory.
+// Default arm64 loads and stores require Normal memory with Inner and Outer
+// Write-Back cacheability, as in the Go heap. The amd64 dwcas_avx backend
+// also requires write-back memory. A load or failed comparison may write
+// back the value it observes. Use the methods for concurrent access to the
+// pair. They panic on architectures other than amd64 and arm64.
 //
 // Helpers:
 //   - [New] allocates a 16-byte-aligned pair.
@@ -78,68 +78,39 @@ func (p *Uint128) TryAcqRel(old, new Uint128) bool {
 	return arch.TryAcqRel((*arch.Pair)(p), old, new)
 }
 
-// Relaxed is a 128-bit compare-and-swap (CAS) with relaxed ordering on both
-// success and failure.
-//
-// It always returns:
-//   - prev: the value observed in memory at the time of the CAS attempt.
-//   - swapped: true if the swap happened.
-//
-// Contract:
-//   - p must be non-nil.
-//   - p must be 16-byte aligned.
-//   - On unsupported architectures, Relaxed panics.
+// Relaxed atomically replaces *p with new if *p equals old.
+// It returns the observed pair and whether the swap succeeded.
+// Success and failure have relaxed ordering.
 func (p *Uint128) Relaxed(old, new Uint128) (prev Uint128, swapped bool) {
 	checkAligned(p)
 	prev, swapped = arch.Cas128Relaxed((*arch.Pair)(p), old, new)
 	return
 }
 
-// Acquire is a 128-bit compare-and-swap (CAS) with acquire ordering on success
-// and relaxed ordering on failure.
-//
-// It always returns:
-//   - prev: the value observed in memory at the time of the CAS attempt.
-//   - swapped: true if the swap happened.
-//
-// Contract:
-//   - p must be non-nil.
-//   - p must be 16-byte aligned.
-//   - On unsupported architectures, Acquire panics.
+// Acquire atomically replaces *p with new if *p equals old.
+// It returns the observed pair and whether the swap succeeded.
+// Success has acquire ordering and failure has relaxed ordering.
 func (p *Uint128) Acquire(old, new Uint128) (prev Uint128, swapped bool) {
 	checkAligned(p)
 	prev, swapped = arch.Cas128Acquire((*arch.Pair)(p), old, new)
 	return
 }
 
-// Release is a 128-bit compare-and-swap (CAS) with release ordering on success
-// and relaxed ordering on failure.
-//
-// It always returns:
-//   - prev: the value observed in memory at the time of the CAS attempt.
-//   - swapped: true if the swap happened.
-//
-// Contract:
-//   - p must be non-nil.
-//   - p must be 16-byte aligned.
-//   - On unsupported architectures, Release panics.
+// Release atomically replaces *p with new if *p equals old.
+// It returns the observed pair and whether the swap succeeded.
+// Success has release ordering and failure has relaxed ordering.
 func (p *Uint128) Release(old, new Uint128) (prev Uint128, swapped bool) {
 	checkAligned(p)
 	prev, swapped = arch.Cas128Release((*arch.Pair)(p), old, new)
 	return
 }
 
-// AcqRel is a 128-bit compare-and-swap (CAS) with acquire-release ordering on
-// success and relaxed ordering on failure.
+// AcqRel atomically replaces *p with new if *p equals old.
+// It returns the observed pair and whether the swap succeeded.
+// Success has acquire-release ordering and failure has relaxed ordering.
 //
-// It always returns:
-//   - prev: the value observed in memory at the time of the CAS attempt.
-//   - swapped: true if the swap happened.
-//
-// Contract:
-//   - p must be non-nil.
-//   - p must be 16-byte aligned.
-//   - On unsupported architectures, AcqRel panics.
+// After a mismatch, prev can serve as the expected pair for a retry.
+// Use [Uint128.TryAcqRel] if only the success flag matters.
 func (p *Uint128) AcqRel(old, new Uint128) (prev Uint128, swapped bool) {
 	checkAligned(p)
 	prev, swapped = arch.Cas128AcqRel((*arch.Pair)(p), old, new)

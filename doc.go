@@ -1,48 +1,43 @@
-// Package dwcas provides 128-bit (double-word) atomic loads, stores, and
-// compare-and-swap (CAS) on [Uint128].
+// Package dwcas provides atomic 128-bit loads, stores, and compare-and-swap
+// (CAS) on a pair of uint64 values.
 //
-// Intended use cases
+// A queue can use [Uint128] to hold a slot index in Lo and a generation
+// in Hi. Comparing both words detects reuse of the same index with a
+// different generation. Use [New] for a standalone pair or
+// [PlaceAlignedUint128] for a pair in a byte slice.
 //
-//   - Lock-free algorithms that pair a slot index with a generation counter
-//     to mitigate ABA when a slot is reused.
-//   - Composite state machines where two 64-bit words must move together.
-//   - Low-level runtime-like data structures (queues, stacks) where a single 128-bit
-//     CAS reduces coordination overhead.
+// # Comparing and retrying
 //
-// # Atomicity and memory ordering
+// Use [Uint128.TryAcqRel] when only the success flag matters. It returns
+// false only if at least one word differs from the expected pair.
 //
-// Each method observes or updates both words as one atomic operation.
-// [Uint128.LoadRelaxed] and [Uint128.LoadAcquire] return a coherent snapshot.
-// [Uint128.StoreRelaxed] and [Uint128.StoreRelease] replace the entire pair.
+// [Uint128.AcqRel] also returns the pair observed during the comparison.
+// On success, this is the pair that was replaced. On a mismatch, decide
+// whether the update still applies. If it does, use the returned pair as
+// the next expected value and recompute the replacement from it.
+//
+// Both forms take their success ordering from the method name. The same
+// choice of result is available for [Uint128.Relaxed], [Uint128.Acquire],
+// and [Uint128.Release] through [Uint128.TryRelaxed], [Uint128.TryAcquire],
+// and [Uint128.TryRelease].
+//
+// Every mismatch guarantees only relaxed ordering. You can use both words
+// for the next comparison. Before reading a payload they describe, use an
+// acquire operation that observes its publication.
+//
+// # Loads, stores, and ordering
+//
+// [Uint128.LoadRelaxed] and [Uint128.LoadAcquire] return one coherent pair.
+// [Uint128.StoreRelaxed] and [Uint128.StoreRelease] replace both words.
 // When an acquire load observes a release store, accesses before the store
 // are ordered before accesses after the load.
 //
+// The backends can provide stronger ordering. On amd64, locked CAS has at
+// least acquire-release ordering on either outcome. On arm64, CAS methods
+// with acquire ordering also acquire on a mismatch.
+//
 // The pair operations use uninstrumented assembly. Go's race detector may
 // report a race on data whose accesses are synchronized solely through the pair.
-//
-// # Return values
-//
-// [Uint128.TryRelaxed], [Uint128.TryAcquire], [Uint128.TryRelease], and
-// [Uint128.TryAcqRel] return true on a swap and false only on a mismatch. The four
-// compare-exchange methods ([Uint128.Relaxed], [Uint128.Acquire],
-// [Uint128.Release], and [Uint128.AcqRel]) return:
-//   - prev: the value observed in memory at the time of the CAS attempt
-//   - swapped: true if the swap happened
-//
-// # Ordering contracts
-//
-// Success ordering vs failure ordering:
-//
-//   - Relaxed and TryRelaxed: success = relaxed, failure = relaxed
-//   - Acquire and TryAcquire: success = acquire, failure = relaxed
-//   - Release and TryRelease: success = release, failure = relaxed
-//   - AcqRel and TryAcqRel: success = acq_rel, failure = relaxed
-//
-// Some architectures and backends may provide stronger ordering than requested.
-// In particular:
-//   - amd64's LOCKed instructions are at least acquire-release for both success
-//     and failure.
-//   - On arm64, CAS methods with acquire ordering also acquire on a mismatch.
 //
 // # Manual barriers
 //

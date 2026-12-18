@@ -5,17 +5,19 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/dwcas/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/dwcas)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Languages:** English | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
+Atomic 128-bit loads, stores, and compare-and-swap (CAS) for Go.
 
-128-bit (double-word) atomic loads, stores, and compare-and-swap (CAS) for Go.
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-## At a glance
+## Overview
 
-- Single atomic 128-bit compare-and-swap (CAS) on amd64/arm64.
-- Intended for lock-free algorithms (versioned state, ABA mitigation, composite updates).
-- Default arm64 builds target FEAT_LSE2 for atomic pair loads and stores. Use `-tags=dwcas_llsc` on older CPUs.
+A ring buffer reuses its slots. Between reading the cursor and trying to advance it, a goroutine can miss a full turn of the ring and see the same index again.
 
-## Install
+`dwcas` lets you compare the index and its generation in one atomic operation. A `Uint128` holds both values in its two `uint64` words, `Lo` and `Hi`. A different generation makes the comparison fail even when the index matches, helping lock-free data structures detect reuse (the ABA problem).
+
+## Installation
+
+Use Go 1.27 or later on [amd64 or arm64](#supported-architectures-and-backends). On arm64 without FEAT_LSE2, build with `-tags=dwcas_llsc`.
 
 ```bash
 go get code.hybscloud.com/dwcas
@@ -23,95 +25,72 @@ go get code.hybscloud.com/dwcas
 
 ## Examples
 
-### Compare and swap a pair
+### Reserve a ticket
 
-`dwcas.New` allocates a 16-byte-aligned pair. `AcqRel` returns the pair it observed and whether it replaced it.
+In this four-slot ring, `Lo` is the next index and `Hi` counts complete turns. The example steps through two callers starting at `{0 7}`. The first reserves four tickets with `TryAcqRel`. It only needs to know whether the reservation succeeded.
 
 ```go
-v := dwcas.New(1, 2)
+const slots = 4
+advance := func(p dwcas.Uint128, n uint64) dwcas.Uint128 {
+	i := p.Lo + n
+	return dwcas.Uint128{Lo: i % slots, Hi: p.Hi + i/slots}
+}
 
-old := dwcas.Uint128{Lo: 1, Hi: 2}
-newv := dwcas.Uint128{Lo: 3, Hi: 4}
+cursor := dwcas.New(0, 7)
+want := cursor.LoadRelaxed()
+fmt.Println(cursor.TryAcqRel(want, advance(want, slots))) // true
 
-prev, swapped := v.AcqRel(old, newv)
-fmt.Println(prev, swapped, v.LoadRelaxed()) // {1 2} true {3 4}
+prev, ok := cursor.AcqRel(want, advance(want, 1))
+fmt.Println(prev, ok) // {0 8} false
+if !ok {
+	fmt.Println(cursor.AcqRel(prev, advance(prev, 1))) // {0 8} true
+}
+fmt.Println(cursor.LoadRelaxed()) // {1 8}
 ```
+
+The batch leaves the index at zero but advances the generation to 8. The second caller’s `AcqRel` returns `{0 8} false`. A ticket in the new generation is acceptable, so the caller recomputes the next pair from `prev` and retries once without another load. The successful call returns the ticket `{0 8}` and advances the cursor to `{1 8}`.
+
+A ticket identifies a position. The ring still needs a way to tell when the previous user has finished with that slot. [Deciding whether to retry](agents/retry.md) · [Measuring retries](BENCHMARKS.md#cas-retries-under-contention)
 
 ### Publish a buffer range
 
-A producer publishes the byte offset (`Lo`) and length (`Hi`) of a nonempty payload together. A zero length marks an empty descriptor.
+The producer publishes the byte offset (`Lo`) and length (`Hi`) of a nonempty payload together. Until `StoreRelease`, the reader sees a length of zero even though the producer has already copied `"hello"`.
 
 ```go
 buffer := make([]byte, 64)
 published := dwcas.New(0, 0)
 
-// Producer
 const offset = 8
 n := copy(buffer[offset:], "hello")
-published.StoreRelease(dwcas.Uint128{Lo: offset, Hi: uint64(n)})
+fmt.Println(published.LoadAcquire().Hi) // 0
 
-// Reader
+published.StoreRelease(dwcas.Uint128{Lo: offset, Hi: uint64(n)})
 span := published.LoadAcquire()
 if span.Hi != 0 {
-	fmt.Printf("%s\n", buffer[span.Lo:span.Lo+span.Hi])
+	fmt.Printf("%s\n", buffer[span.Lo:span.Lo+span.Hi]) // hello
 }
 ```
 
-When the reader observes the published pair, it can read the initialized bytes. The producer keeps that range unchanged until the reader finishes.
+Once `LoadAcquire` observes the published pair, the reader can read the initialized bytes. The producer keeps that range unchanged until the reader finishes. If goroutines synchronize only through the pair, `-race` may report a race on the buffer because the assembly is uninstrumented.
 
-When goroutines synchronize only through this pair, `-race` may report a race on the buffer because the pair operations use uninstrumented assembly.
-
-The application defines the layout of `published`. In a Linux `io_uring` provided-buffer ring, a 128-bit store to the first descriptor would also write the 16-bit ring tail at byte offset 14. `uring.BufferRing.Add` writes the address, length, and buffer ID. `Advance` updates the tail to publish the buffers. [Linux buffer-ring layout](https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/io_uring.h#L816-L836)
-
-## APIs
-
-### Core type
-
-- `type Uint128 struct { Lo uint64; Hi uint64 }`
-
-### Loads and stores
-
-- `LoadRelaxed() Uint128` and `LoadAcquire() Uint128` return one coherent pair.
-- `StoreRelaxed(value Uint128)` and `StoreRelease(value Uint128)` replace both words atomically.
-
-### Compare-and-swap methods
-
-The four `Try` methods take `(old, new Uint128)` and return `bool`. A false result means the value differed from `old`. On arm64 LL/SC, a matching comparison retries if the reservation is lost, so a call has no fixed step bound.
-
-The four compare-exchange methods also return the observed pair.
-
-- `prev`: the value observed in memory at the time of the CAS attempt
-- `swapped`: `true` if the swap happened
-
-Methods:
-
-- `(*Uint128) Relaxed(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) Acquire(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) Release(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) AcqRel(old, new Uint128) (prev Uint128, swapped bool)`
-
-### Allocation and placement
-
-- `func New(lo, hi uint64) *Uint128`
-- `func CanPlaceAlignedUint128(p []byte, off int) bool`
-- `func PlaceAlignedUint128(p []byte, off int) (n int, u128 *Uint128)`
+Check the layout before replacing a whole pair. In a [Linux `io_uring` buffer ring](https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/io_uring.h#L816-L836), a 128-bit store to the first descriptor would also overwrite the 16-bit tail at byte offset 14. Use `uring.BufferRing.Add` to write the address, length, and buffer ID, then `Advance` to publish them.
 
 ## Memory ordering
 
-The CAS methods specify separate success and failure orderings.
+`LoadRelaxed` and `LoadAcquire` return a coherent pair. `StoreRelaxed` and `StoreRelease` replace both words unconditionally.
 
-| Method          | Success | Failure |
-|-----------------|---|---|
-| `(*Uint128).Relaxed`, `(*Uint128).TryRelaxed` | relaxed | relaxed |
-| `(*Uint128).Acquire`, `(*Uint128).TryAcquire` | acquire | relaxed |
-| `(*Uint128).Release`, `(*Uint128).TryRelease` | release | relaxed |
-| `(*Uint128).AcqRel`, `(*Uint128).TryAcqRel`  | acq_rel | relaxed |
+All CAS methods compare both words with `old` and store `new` only on a match. The `Try` methods return `false` only on a mismatch. The other methods return the observed pair on either outcome, followed by the success flag.
 
-Notes:
+| `bool` | `(Uint128, bool)` | Success | Mismatch |
+|---|---|---|---|
+| `TryRelaxed` | `Relaxed` | relaxed | relaxed |
+| `TryAcquire` | `Acquire` | acquire | relaxed |
+| `TryRelease` | `Release` | release | relaxed |
+| `TryAcqRel` | `AcqRel` | acquire-release | relaxed |
 
-- Some backends are stronger than requested.
-  - On `amd64`, `LOCK`ed operations are at least acquire-release on both success and failure.
-  - On arm64, CAS methods with acquire ordering also acquire on a mismatch.
+A mismatch guarantees only relaxed ordering. You can reuse the observed pair in a comparison. To read a payload it describes, use an acquire operation that observes its publication.
+
+Some backends provide stronger ordering. Locked CAS on amd64 provides at least acquire-release ordering on both outcomes. On arm64, CAS methods with acquire ordering also acquire on a mismatch.
 
 ### Manual barriers
 
@@ -123,44 +102,39 @@ On arm64, these barriers order ordinary accesses to write-back shared memory wit
 
 On amd64 all three act as compiler barriers. The CPU may reorder a load with an earlier store to a different address.
 
-## Alignment requirement
+## Alignment and placement
 
-The receiver must point to writable, 16-byte-aligned memory. Default arm64 loads and stores require Normal memory with Inner and Outer Write-Back cacheability, as in the Go heap. A load or failed CAS may write back the observed value. Use the atomic methods for concurrent access.
+Use `dwcas.New(lo, hi)` for a standalone pair. The receiver must point to writable, 16-byte-aligned memory. Even a load or a failed CAS may write back the observed value. Copying a `Uint128` does not preserve the alignment guarantee. Use the atomic methods for concurrent access.
 
-Default builds leave receiver alignment to the caller. With `-tags=dwcasdebug`, the atomic methods panic on a nil or misaligned receiver.
-
-Use `dwcas.New` to allocate a 16-byte-aligned `*Uint128` in Go-managed memory.
-
-`CanPlaceAlignedUint128` reports whether `off` is nonnegative and at least 31 bytes remain in the slice from that offset. `PlaceAlignedUint128` panics if the check fails. On success it returns the byte count (16 to 31, including padding) and the aligned pointer.
+For a pair in a byte slice, `CanPlaceAlignedUint128` checks that `off` is nonnegative and at least 31 bytes remain in the slice from `off`. `PlaceAlignedUint128` panics if this check fails. It returns the number of bytes used (16 to 31, including padding) and the aligned pointer.
 
 ```go
-buf := make([]byte, 256)
 off := 7
+buf := make([]byte, off+31)
+fmt.Println(dwcas.CanPlaceAlignedUint128(buf[:off+30], off)) // false
 
-n, v := dwcas.PlaceAlignedUint128(buf, off)
-*v = dwcas.Uint128{Lo: 1, Hi: 2}
-
+n, pair := dwcas.PlaceAlignedUint128(buf, off)
+pair.StoreRelaxed(dwcas.Uint128{Lo: 1, Hi: 2})
 off += n
+fmt.Println(pair.LoadRelaxed())                     // {1 2}
+fmt.Println(dwcas.CanPlaceAlignedUint128(buf, off)) // false
 ```
+
+Keep the backing storage and the `*Uint128` reachable through Go references. Do not convert the pointer to `uintptr` and back. The garbage collector cannot trace addresses stored in `Lo` or `Hi`. A queue can keep pointers in a reachable slice and store indices in the pair.
+
+Normal builds leave alignment to the caller. With `-tags=dwcasdebug`, atomic methods panic on a nil or misaligned receiver.
 
 ## Supported architectures and backends
 
-- On `amd64`, CAS and default pair loads use `LOCK CMPXCHG16B`. Default stores retry on a mismatch.
-  - For read-heavy workloads, `-tags=dwcas_avx` uses one aligned `VMOVDQA` per standalone load or store. The OS must enable AVX and the CPU must guarantee atomic aligned 16-byte vector accesses to write-back memory.
-- `arm64`:
-  - Default builds use `LDP` and `STP` for relaxed pair access. Acquire loads add `DMB ISHLD` after the load. Release stores add `DMB ISH` before the store. CAS uses the LSE `CASP` family.
-  - opt-in LL/SC: `-tags=dwcas_llsc` (portable baseline via `LDXP`/`LDAXP` with `STXP` or `STLXP`).
+`dwcas` uses `unsafe` and assembly. On architectures other than amd64 and arm64, atomic methods and manual barriers panic.
 
-## Safety notes
-
-`dwcas` uses `unsafe` and architecture-specific assembly.
-
-- Keep a `*Uint128` reachable as a Go pointer. Do not convert it to `uintptr` and back, and do not store it in untracked memory.
-- The garbage collector can reclaim a Go object whose address is stored only in `Lo` or `Hi`. A queue can keep pointers in a reachable slice and store a slot index and generation in the pair.
-- A copied `Uint128` value does not carry alignment guarantees. Alignment is a property of the address you pass to these methods.
+- **amd64** requires `CMPXCHG16B`. CAS and default pair accesses use `LOCK CMPXCHG16B`. Stores retry on a mismatch.
+- **amd64 with `-tags=dwcas_avx`** uses one aligned `VMOVDQA` per standalone load or store. The OS must enable AVX and the CPU must guarantee atomic aligned 16-byte vector accesses to write-back memory. CAS is unchanged.
+- **arm64** uses the LSE `CASP` family for CAS. Default pair loads and stores require FEAT_LSE2 and Normal memory with Inner and Outer Write-Back cacheability, as on the Go heap. Acquire loads add `DMB ISHLD` after `LDP`. Release stores add `DMB ISH` before `STP`.
+- **arm64 with `-tags=dwcas_llsc`** uses `LDXP` or `LDAXP` with `STXP` or `STLXP`. A `Try` mismatch needs only one differing word. Loads and CAS methods that return a mismatched pair validate both words by writing them back. A lost reservation can cause unbounded retries.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+[MIT](LICENSE)
 
-©2025 Hayabusa Cloud Co., Ltd.
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
