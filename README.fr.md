@@ -5,17 +5,19 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/dwcas/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/dwcas)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Langues : [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
+Chargements, écritures et opérations de comparaison et d’échange (CAS) atomiques sur 128 bits en Go.
 
-Chargements, écritures et compare-and-swap (CAS) atomiques de 128 bits pour Go.
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
-## En bref
+## Présentation
 
-- CAS 128 bits atomique en une seule opération sur `amd64`/`arm64`.
-- Conçu pour les algorithmes lock-free (état versionné, mitigation ABA, mises à jour composites).
-- Sur arm64, la compilation par défaut cible FEAT_LSE2. Pour les processeurs plus anciens, utilisez `-tags=dwcas_llsc`.
+Un tampon circulaire réutilise ses emplacements. Entre le moment où une goroutine lit le curseur et celui où elle tente de le faire avancer, le curseur peut avoir fait un tour complet et retrouvé le même indice.
+
+Avec `dwcas`, vous pouvez comparer l’indice et sa génération en une seule opération atomique. Un `Uint128` contient ces deux valeurs dans ses champs `Lo` et `Hi`, de type `uint64`. Si la génération a changé, la comparaison échoue même lorsque l’indice est identique. Les structures de données sans verrou peuvent ainsi détecter la réutilisation d’un emplacement et limiter le risque lié au problème ABA.
 
 ## Installation
+
+Utilisez Go 1.27 ou une version ultérieure sur [amd64 ou arm64](#architectures-et-implémentations). Sur arm64 sans FEAT_LSE2, compilez avec `-tags=dwcas_llsc`.
 
 ```bash
 go get code.hybscloud.com/dwcas
@@ -23,95 +25,72 @@ go get code.hybscloud.com/dwcas
 
 ## Exemples
 
-### Comparer et échanger une paire
+### Réserver un ticket
 
-`dwcas.New` alloue une paire alignée sur 16 octets. `AcqRel` renvoie la paire observée et indique si l’échange a réussi.
+Dans cet anneau à quatre emplacements, `Lo` indique le prochain indice et `Hi` compte les tours complets. L’exemple suit les étapes de deux réservations qui partent de `{0 7}`. Le premier appelant réserve quatre tickets avec `TryAcqRel`, car seul le succès de la réservation l’intéresse.
 
 ```go
-v := dwcas.New(1, 2)
+const slots = 4
+advance := func(p dwcas.Uint128, n uint64) dwcas.Uint128 {
+	i := p.Lo + n
+	return dwcas.Uint128{Lo: i % slots, Hi: p.Hi + i/slots}
+}
 
-old := dwcas.Uint128{Lo: 1, Hi: 2}
-newv := dwcas.Uint128{Lo: 3, Hi: 4}
+cursor := dwcas.New(0, 7)
+want := cursor.LoadRelaxed()
+fmt.Println(cursor.TryAcqRel(want, advance(want, slots))) // true
 
-prev, swapped := v.AcqRel(old, newv)
-fmt.Println(prev, swapped, v.LoadRelaxed()) // {1 2} true {3 4}
+prev, ok := cursor.AcqRel(want, advance(want, 1))
+fmt.Println(prev, ok) // {0 8} false
+if !ok {
+	fmt.Println(cursor.AcqRel(prev, advance(prev, 1))) // {0 8} true
+}
+fmt.Println(cursor.LoadRelaxed()) // {1 8}
 ```
+
+La réservation du lot ramène l’indice à zéro et fait passer la génération à 8. Pour le second appelant, `AcqRel` renvoie `{0 8} false`. Comme un ticket de la nouvelle génération lui convient, il recalcule la paire suivante à partir de `prev` et réessaie une fois sans chargement supplémentaire. Cet appel réussit, renvoie le ticket `{0 8}` et fait avancer le curseur à `{1 8}`.
+
+Un ticket désigne un emplacement. L’anneau doit encore permettre de savoir quand l’utilisateur précédent a fini de s’en servir. [Décider de réessayer](agents/retry.md) · [Mesurer les nouvelles tentatives](BENCHMARKS.md#cas-retries-under-contention)
 
 ### Publier une plage d’octets
 
-Le producteur publie ensemble la position de départ (`Lo`) et la longueur (`Hi`) d’un bloc de données non vide, toutes deux exprimées en octets. Une longueur nulle indique un descripteur vide.
+Le producteur publie ensemble la position de départ (`Lo`) et la longueur (`Hi`) d’une plage non vide, toutes deux en octets. Avant `StoreRelease`, le lecteur voit encore une longueur nulle alors que le producteur a déjà copié `"hello"`.
 
 ```go
 buffer := make([]byte, 64)
 published := dwcas.New(0, 0)
 
-// Producteur
 const offset = 8
 n := copy(buffer[offset:], "hello")
-published.StoreRelease(dwcas.Uint128{Lo: offset, Hi: uint64(n)})
+fmt.Println(published.LoadAcquire().Hi) // 0
 
-// Lecteur
+published.StoreRelease(dwcas.Uint128{Lo: offset, Hi: uint64(n)})
 span := published.LoadAcquire()
 if span.Hi != 0 {
-	fmt.Printf("%s\n", buffer[span.Lo:span.Lo+span.Hi])
+	fmt.Printf("%s\n", buffer[span.Lo:span.Lo+span.Hi]) // hello
 }
 ```
 
-Dès que le lecteur observe la paire publiée, il peut lire les octets écrits par le producteur. Le producteur conserve leur contenu intact jusqu’à la fin de la lecture.
+Dès que `LoadAcquire` renvoie la paire publiée, le lecteur peut lire les octets initialisés. Le producteur conserve cette plage intacte jusqu’à la fin de la lecture. Si les goroutines se synchronisent uniquement au moyen de cette paire, `-race` peut signaler un conflit d’accès au tampon, car les opérations sur la paire utilisent du code assembleur sans instrumentation.
 
-Si les goroutines se synchronisent uniquement au moyen de cette paire, `-race` peut signaler un conflit d’accès au tampon, car les opérations sur la paire utilisent du code assembleur sans instrumentation.
+Vérifiez la disposition des champs avant de remplacer une paire entière. Dans un [anneau de tampons fournis à `io_uring` sous Linux](https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/io_uring.h#L816-L836), une écriture de 128 bits dans le premier descripteur écraserait aussi l’indice de fin de l’anneau, un champ de 16 bits situé à 14 octets du début du descripteur. Utilisez `uring.BufferRing.Add` pour écrire l’adresse, la longueur et l’identifiant du tampon, puis `Advance` pour le publier.
 
-L’application définit la disposition des champs de `published`. Dans un anneau de tampons fournis à `io_uring` sous Linux, une écriture de 128 bits dans le premier descripteur écrirait aussi l’indice de fin de l’anneau, un champ de 16 bits situé à 14 octets du début du descripteur. `uring.BufferRing.Add` écrit l’adresse, la longueur et l’identifiant du tampon. `Advance` publie les tampons en mettant cet indice à jour. [Structure de l’anneau sous Linux](https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/io_uring.h#L816-L836)
+## Ordre des accès mémoire
 
-## APIs
+`LoadRelaxed` et `LoadAcquire` renvoient une paire cohérente. `StoreRelaxed` et `StoreRelease` remplacent les deux mots sans condition.
 
-### Type principal
+Toutes les méthodes CAS comparent les deux mots à `old` et n’écrivent `new` que si les deux correspondent. Les méthodes `Try` ne renvoient `false` qu’en cas de différence. Les autres renvoient dans les deux cas la paire observée, suivie d’un booléen qui indique si l’échange a eu lieu.
 
-- `type Uint128 struct { Lo uint64; Hi uint64 }`
+| `bool` | `(Uint128, bool)` | Succès | Échec de la comparaison |
+|---|---|---|---|
+| `TryRelaxed` | `Relaxed` | relaxed | relaxed |
+| `TryAcquire` | `Acquire` | acquire | relaxed |
+| `TryRelease` | `Release` | release | relaxed |
+| `TryAcqRel` | `AcqRel` | acquire-release | relaxed |
 
-### Chargements et écritures
+En cas de différence, seul l’ordre relaxed est garanti. Vous pouvez réutiliser la paire observée pour la comparaison suivante. Pour lire les données qu’elle décrit, utilisez une opération acquire qui observe leur publication.
 
-- `LoadRelaxed() Uint128` et `LoadAcquire() Uint128` renvoient la paire en une seule lecture atomique.
-- `StoreRelaxed(value Uint128)` et `StoreRelease(value Uint128)` remplacent les deux mots en une seule écriture atomique.
-
-### Méthodes de comparaison et d’échange
-
-Les quatre méthodes `Try` prennent `(old, new Uint128)` et renvoient un `bool`. Un résultat `false` indique que la valeur différait de `old`. Sur arm64 avec LL/SC, si les valeurs correspondent et que la réservation est perdue, la méthode réessaie. Le nombre d’étapes par appel est donc sans borne fixe.
-
-Les quatre méthodes compare-exchange renvoient aussi la paire observée.
-
-- `prev` : la valeur observée en mémoire au moment de la tentative de CAS
-- `swapped` : `true` si l'échange a eu lieu
-
-Méthodes :
-
-- `(*Uint128) Relaxed(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) Acquire(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) Release(old, new Uint128) (prev Uint128, swapped bool)`
-- `(*Uint128) AcqRel(old, new Uint128) (prev Uint128, swapped bool)`
-
-### Allocation et placement
-
-- `func New(lo, hi uint64) *Uint128`
-- `func CanPlaceAlignedUint128(p []byte, off int) bool`
-- `func PlaceAlignedUint128(p []byte, off int) (n int, u128 *Uint128)`
-
-## Ordonnancement mémoire
-
-Les méthodes CAS spécifient séparément les ordres mémoire en cas de succès et d’échec.
-
-| Méthode | Succès | Échec |
-|---------|--------|-------|
-| `(*Uint128).Relaxed`, `(*Uint128).TryRelaxed` | relaxed | relaxed |
-| `(*Uint128).Acquire`, `(*Uint128).TryAcquire` | acquire | relaxed |
-| `(*Uint128).Release`, `(*Uint128).TryRelease` | release | relaxed |
-| `(*Uint128).AcqRel`, `(*Uint128).TryAcqRel`  | acq_rel | relaxed |
-
-Notes :
-
-- Certains backends peuvent être plus forts que demandé.
-  - Sur `amd64`, les opérations `LOCK` sont au minimum acquire-release en succès comme en échec.
-  - Sur arm64, les méthodes CAS avec sémantique acquire la conservent en cas d’échec de la comparaison.
+Certaines implémentations offrent des garanties plus fortes. Sur amd64, un CAS avec `LOCK` garantit au moins l’ordre acquire-release dans les deux cas. Sur arm64, les méthodes CAS avec sémantique acquire l’appliquent aussi en cas de différence.
 
 ### Barrières manuelles
 
@@ -123,44 +102,39 @@ Sur arm64, ces barrières ordonnent les accès ordinaires à la mémoire partag�
 
 Sur amd64, les trois fonctions agissent comme des barrières de compilation. Le processeur peut réordonner une lecture par rapport à une écriture antérieure à une autre adresse.
 
-## Exigence d'alignement
+## Alignement et placement
 
-Le récepteur doit pointer vers une zone accessible en écriture et alignée sur 16 octets. Sur arm64, les chargements et écritures du backend par défaut exigent une mémoire Normal avec les attributs Inner et Outer Write-Back, comme celle du tas Go. Un chargement ou un CAS en échec peut réécrire la valeur observée. Pour les accès concurrents, utilisez les méthodes atomiques de la paire.
+Utilisez `dwcas.New(lo, hi)` pour créer une paire indépendante. Le récepteur doit pointer vers une zone accessible en écriture et alignée sur 16 octets. Même un chargement ou un CAS qui échoue peut réécrire la valeur observée. La copie d’un `Uint128` ne conserve pas la garantie d’alignement. Pour les accès concurrents, utilisez les méthodes atomiques.
 
-Par défaut, l’appelant garantit l’alignement du récepteur. Avec `-tags=dwcasdebug`, les méthodes atomiques déclenchent un panic si le récepteur est `nil` ou mal aligné.
-
-Utilisez `dwcas.New` pour allouer un `*Uint128` aligné sur 16 octets dans la mémoire gérée par Go.
-
-`CanPlaceAlignedUint128` indique si `off` est positif ou nul et s’il reste au moins 31 octets dans la tranche à partir de cette position. Si la vérification échoue, `PlaceAlignedUint128` déclenche un panic. En cas de succès, la fonction renvoie le nombre d’octets utilisés (de 16 à 31, alignement compris) et le pointeur aligné.
+Pour placer une paire dans une tranche d’octets, `CanPlaceAlignedUint128` vérifie que `off` est positif ou nul et qu’il reste au moins 31 octets dans la tranche à partir de cette position. Si cette vérification échoue, `PlaceAlignedUint128` déclenche un panic. Sinon, la fonction renvoie le nombre d’octets utilisés (de 16 à 31, remplissage compris) et le pointeur aligné.
 
 ```go
-buf := make([]byte, 256)
 off := 7
+buf := make([]byte, off+31)
+fmt.Println(dwcas.CanPlaceAlignedUint128(buf[:off+30], off)) // false
 
-n, v := dwcas.PlaceAlignedUint128(buf, off)
-*v = dwcas.Uint128{Lo: 1, Hi: 2}
-
+n, pair := dwcas.PlaceAlignedUint128(buf, off)
+pair.StoreRelaxed(dwcas.Uint128{Lo: 1, Hi: 2})
 off += n
+fmt.Println(pair.LoadRelaxed())                     // {1 2}
+fmt.Println(dwcas.CanPlaceAlignedUint128(buf, off)) // false
 ```
 
-## Architectures et backends supportés
+Conservez des références Go à la mémoire sous-jacente et au `*Uint128`. Ne convertissez pas le pointeur en `uintptr` pour le reconvertir ensuite en pointeur. Le ramasse-miettes ne peut pas suivre les adresses stockées dans `Lo` ou `Hi`. Une file peut conserver les pointeurs dans une tranche accessible et stocker les indices dans la paire.
 
-- Sur `amd64`, le CAS et les lectures par défaut utilisent `LOCK CMPXCHG16B`. Les écritures par défaut sont retentées si la comparaison échoue.
-  - Pour les charges à forte proportion de lectures, `-tags=dwcas_avx` utilise une instruction `VMOVDQA` alignée par lecture ou écriture indépendante. Le système doit activer AVX et le processeur doit garantir l’atomicité des accès vectoriels alignés de 16 octets en mémoire write-back.
-- `arm64` :
-  - Les accès relâchés utilisent `LDP` et `STP`. Un chargement acquire ajoute `DMB ISHLD` après `LDP`. Une écriture release ajoute `DMB ISH` avant `STP`. Le CAS utilise la famille `CASP` de LSE.
-  - LL/SC optionnel : `-tags=dwcas_llsc` (base portable via `LDXP`/`LDAXP` avec `STXP` ou `STLXP`).
+Par défaut, l’appelant garantit l’alignement. Avec `-tags=dwcasdebug`, les méthodes atomiques déclenchent un panic si le récepteur est nil ou mal aligné.
 
-## Notes de sécurité
+## Architectures et implémentations
 
-`dwcas` utilise `unsafe` et de l'assemblage spécifique à l'architecture.
+`dwcas` utilise `unsafe` et du code assembleur. Sur les architectures autres qu’amd64 et arm64, les méthodes atomiques et les barrières manuelles déclenchent un panic.
 
-- Gardez `*Uint128` atteignable en tant que pointeur Go. Ne le convertissez pas en `uintptr` puis de nouveau, et ne le stockez pas dans une mémoire non suivie.
-- Si l’adresse d’un objet Go est conservée uniquement dans `Lo` ou `Hi`, le ramasse-miettes peut libérer l’objet. Une file peut conserver les pointeurs dans une tranche qui reste accessible et stocker dans la paire l’indice de la case et son numéro de génération.
-- Une valeur `Uint128` copiée ne transporte pas de garanties d'alignement. L'alignement est une propriété de l'adresse passée à ces méthodes.
+- **amd64** exige `CMPXCHG16B`. Le CAS et les accès par défaut à la paire utilisent `LOCK CMPXCHG16B`. Les écritures sont retentées si les valeurs diffèrent.
+- **amd64 avec `-tags=dwcas_avx`** utilise une instruction `VMOVDQA` alignée par chargement ou écriture indépendante. Le système d’exploitation doit activer AVX et le processeur doit garantir l’atomicité des accès vectoriels alignés de 16 octets en mémoire write-back. Le CAS reste inchangé.
+- **arm64** utilise la famille `CASP` de LSE pour le CAS. Les chargements et écritures par défaut exigent FEAT_LSE2 et une mémoire Normal avec les attributs Inner et Outer Write-Back, comme celle du tas Go. Un chargement acquire ajoute `DMB ISHLD` après `LDP`. Une écriture release ajoute `DMB ISH` avant `STP`.
+- **arm64 avec `-tags=dwcas_llsc`** associe `LDXP` ou `LDAXP` à `STXP` ou `STLXP`. Il suffit qu’un mot diffère pour que `Try` détecte un échec. Les chargements et les CAS qui renvoient la paire en cas de différence valident les deux mots en les réécrivant. La perte de la réservation exclusive peut entraîner un nombre illimité de tentatives.
 
 ## Licence
 
-MIT — voir [LICENSE](./LICENSE).
+[MIT](LICENSE)
 
-©2025 Hayabusa Cloud Co., Ltd.
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

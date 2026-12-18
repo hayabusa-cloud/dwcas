@@ -2,7 +2,7 @@
 
 ## Package Overview
 
-dwcas provides 128-bit atomic loads, stores, and compare-and-swap on amd64 and arm64.
+For callers, see the [usage guide](../../AGENTS.md). When changing `dwcas`, check both CAS result forms against the [ordering contract](../../README.md#memory-ordering).
 
 ## Architecture
 
@@ -17,9 +17,11 @@ dwcas provides 128-bit atomic loads, stores, and compare-and-swap on amd64 and a
 
 ## Memory Ordering Semantics
 
-| Method | Meaning |
+The method name selects ordering on success for both CAS forms. Every mismatch guarantees only relaxed ordering. A failed comparison still returns a coherent pair when the caller requests one.
+
+| Method | Successful CAS |
 |--------|---------|
-| `Relaxed` | No ordering guarantees |
+| `Relaxed` | Atomic pair update without additional ordering |
 | `Acquire` | A successful CAS orders subsequent reads and writes |
 | `Release` | A successful CAS orders preceding reads and writes |
 | `AcqRel` | Both acquire and release |
@@ -27,9 +29,9 @@ dwcas provides 128-bit atomic loads, stores, and compare-and-swap on amd64 and a
 ## Critical Review Points
 
 ### Alignment
-- All 128-bit operations require writable, 16-byte-aligned memory. Default arm64 loads and stores also require Normal memory with Inner and Outer Write-Back cacheability.
-- `New()` guarantees alignment via over-allocation
-- `PlaceAlignedUint128()` computes aligned offset in byte slices
+- Atomic receivers require writable, 16-byte-aligned memory. Default arm64 loads and stores also require Normal memory with Inner and Outer Write-Back cacheability.
+- `New(lo, hi)` returns an aligned pointer. A copy of the value has no such guarantee.
+- `PlaceAlignedUint128(p, off)` requires a nonnegative offset with at least 31 bytes remaining in `len(p)`. Its count includes padding.
 
 ### Pointer Provenance
 - Use `unsafe.Add()` (Go 1.17+) not uintptr arithmetic
@@ -42,13 +44,13 @@ dwcas provides 128-bit atomic loads, stores, and compare-and-swap on amd64 and a
 
 ## Common Issues to Flag
 
-1. **Non-atomic access to Uint128**: Reading/writing Lo/Hi separately is NOT atomic
+1. **Non-atomic access to Uint128**: Read and write a shared pair through its atomic methods. Direct field access is fine for private snapshots.
 2. **Alignment violations**: Pointer must be 16-byte aligned
 3. **arm64 ordering**: Verify the CAS or exclusive sequence implements the requested success ordering
 4. **Register clobbering**: Follow the Go assembly ABI for the target architecture
 
 ## Testing Requirements
 
-- Race detector cannot verify dwcas correctness (low-level primitives)
+- The race detector cannot see the assembly synchronization. Check the publication and reuse protocol as well.
 - Contention tests verify atomicity under concurrent access
 - Cross-architecture builds: amd64, arm64, riscv64, loong64 (stubs)

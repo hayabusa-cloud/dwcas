@@ -4,15 +4,8 @@ import "unsafe"
 
 // New returns a 16-byte-aligned *Uint128 initialized with lo and hi.
 //
-// This is primarily a convenience for algorithms that require 16-byte alignment
-// but do not control allocator/layout details (e.g. when a Uint128 cannot be
-// embedded into a manually-aligned struct).
-//
-// Safety notes:
-//   - The returned pointer refers to Go-managed memory. Keep the *Uint128 reachable
-//     (do not convert it to uintptr and back).
-//   - Alignment is guaranteed, but only for the returned pointer itself. If you copy
-//     the value into another location, you must re-establish 16-byte alignment.
+// Keep the returned Go pointer reachable. Do not convert it to uintptr
+// and back. Copying the value does not guarantee 16-byte alignment.
 func New(lo, hi uint64) *Uint128 {
 	// The backing object has Uint128's natural alignment. At most
 	// 16 - Alignof(Uint128{}) bytes precede the next 16-byte boundary.
